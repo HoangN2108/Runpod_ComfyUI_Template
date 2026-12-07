@@ -1,68 +1,43 @@
 #!/usr/bin/env bash
-# ComfyUI auto-setup for RunPod pods.
-# - Installs ComfyUI + ComfyUI-Manager into /workspace (kept on a network volume)
-# - Reads a JSON list of models and downloads each into ComfyUI/models/<dir>
-# - Skips files that already exist, so restarts are fast
-# - Starts ComfyUI on port 8188, then hands over to RunPod's normal /start.sh
+# Add-on startup script for RunPod's official ComfyUI image (runpod/comfyui).
+# The image already installs and starts ComfyUI at /workspace/runpod-slim/ComfyUI.
+# This script runs in the background alongside it:
+#   - downloads the models listed in your JSON into ComfyUI/models/<dir>
+#   - copies a GitHub repo's files into ComfyUI/input
+# then hands over to the image's own /start.sh (ComfyUI, JupyterLab, FileBrowser).
+# Files already present are skipped, so restarts are fast.
 #
 # Environment variables (set them in the RunPod template):
-#   MODELS_JSON_URL  URL of your models JSON (raw GitHub / Gist / Hugging Face link)
-#                    If empty, /workspace/models.json is used when present.
-#   HF_TOKEN         Hugging Face token (for gated models such as Flux dev)
-#   CIVITAI_TOKEN    Civitai API key
-#   COMFY_ARGS       Extra ComfyUI flags, e.g. "--lowvram --preview-method auto"
-#   UPDATE_COMFY     "true" to git pull ComfyUI on every start (default false)
-#   INPUT_REPO_URL   GitHub repo whose files/folders are copied into ComfyUI/input,
-#                    e.g. https://github.com/<you>/<repo>
-#   INPUT_REPO_BRANCH  optional branch (default: the repo's default branch)
-#   GITHUB_TOKEN     only needed if INPUT_REPO_URL is a private repo
+#   MODELS_JSON_URL    URL of your models JSON (raw GitHub / Gist link)
+#   HF_TOKEN           Hugging Face token (gated models)
+#   CIVITAI_TOKEN      Civitai API key
+#   INPUT_REPO_URL     GitHub repo copied into ComfyUI/input
+#   INPUT_REPO_BRANCH  optional branch
+#   GITHUB_TOKEN       only for a private INPUT_REPO_URL
 
 set -uo pipefail
 
 WORKSPACE="${WORKSPACE:-/workspace}"
-COMFY_DIR="$WORKSPACE/ComfyUI"
-VENV="$WORKSPACE/comfy-venv"
+COMFY_DIR="${COMFY_DIR:-$WORKSPACE/runpod-slim/ComfyUI}"
 LOG="$WORKSPACE/provision.log"
 MODELS_JSON_URL="${MODELS_JSON_URL:-}"
 HF_TOKEN="${HF_TOKEN:-}"
 CIVITAI_TOKEN="${CIVITAI_TOKEN:-}"
-COMFY_ARGS="${COMFY_ARGS:-}"
-UPDATE_COMFY="${UPDATE_COMFY:-false}"
 INPUT_REPO_URL="${INPUT_REPO_URL:-}"
 INPUT_REPO_BRANCH="${INPUT_REPO_BRANCH:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
 log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
-install_comfy() {
-    if ! command -v aria2c >/dev/null 2>&1; then
-        log "Installing aria2 (fast downloads)..."
-        (apt-get update -qq && apt-get install -y -qq aria2 git) >>"$LOG" 2>&1 \
-            || log "aria2 install failed, will use curl instead"
-    fi
-
-    if [ ! -d "$COMFY_DIR/.git" ]; then
-        log "Cloning ComfyUI..."
-        git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR" >>"$LOG" 2>&1
-    elif [ "$UPDATE_COMFY" = "true" ]; then
-        log "Updating ComfyUI..."
-        git -C "$COMFY_DIR" pull --ff-only >>"$LOG" 2>&1 || log "ComfyUI update failed, keeping current version"
-    fi
-
-    if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-Manager" ]; then
-        log "Cloning ComfyUI-Manager..."
-        git clone --depth 1 https://github.com/ltdrdata/ComfyUI-Manager.git \
-            "$COMFY_DIR/custom_nodes/ComfyUI-Manager" >>"$LOG" 2>&1
-    fi
-
-    if [ ! -x "$VENV/bin/python" ]; then
-        log "Creating Python venv (reuses the image's PyTorch)..."
-        python3 -m venv --system-site-packages "$VENV" >>"$LOG" 2>&1
-        "$VENV/bin/pip" install -q --upgrade pip >>"$LOG" 2>&1
-        "$VENV/bin/pip" install -q -r "$COMFY_DIR/requirements.txt" >>"$LOG" 2>&1
-        "$VENV/bin/pip" install -q -r "$COMFY_DIR/custom_nodes/ComfyUI-Manager/requirements.txt" >>"$LOG" 2>&1
-        log "Python packages installed"
-    fi
+wait_for_comfy() {
+    # On the very first start, the image copies ComfyUI into /workspace; wait for it.
+    local i
+    for i in $(seq 1 120); do
+        [ -d "$COMFY_DIR/models" ] && return 0
+        sleep 5
+    done
+    log "ComfyUI folder $COMFY_DIR not found after 10 minutes; creating it"
+    mkdir -p "$COMFY_DIR/models" "$COMFY_DIR/input"
 }
 
 # Turn the JSON (several formats accepted) into lines: url<TAB>dir<TAB>filename
@@ -239,30 +214,20 @@ sync_input_repo() {
     log "Input files copied to $dest ($(find "$src" -type f -not -path '*/.git/*' | wc -l) files)"
 }
 
-start_comfy() {
-    log "Starting ComfyUI on port 8188..."
-    cd "$COMFY_DIR"
-    # shellcheck disable=SC2086
-    nohup "$VENV/bin/python" main.py --listen 0.0.0.0 --port 8188 $COMFY_ARGS \
-        >"$WORKSPACE/comfyui.log" 2>&1 &
-    log "ComfyUI started (log: $WORKSPACE/comfyui.log)"
-}
-
 provision() {
     log "===== Provisioning started ====="
-    install_comfy
+    if ! command -v aria2c >/dev/null 2>&1; then
+        (apt-get update -qq && apt-get install -y -qq aria2) >>"$LOG" 2>&1 \
+            || log "aria2 not installed, using curl"
+    fi
+    wait_for_comfy
     download_models
     sync_input_repo
-    start_comfy
-    log "===== Ready ====="
+    log "===== Done. In ComfyUI press R (or refresh the page) to see new models ====="
 }
 
 mkdir -p "$WORKSPACE"
 provision &
 
-# Keep RunPod's normal services (SSH, JupyterLab) running in the foreground
-if [ -x /start.sh ]; then
-    exec /start.sh
-else
-    sleep infinity
-fi
+# Hand over to the image's normal startup (ComfyUI on 8188, FileBrowser 8080, Jupyter 8888)
+exec /start.sh

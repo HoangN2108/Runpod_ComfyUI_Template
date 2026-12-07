@@ -14,11 +14,6 @@
       "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors",
       "dir": "vae",
       "filename": "qwen_image_2.1_vae_bf16.safetensors"
-    },
-    {
-      "url": "https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/blob/main/bfs_head_v1.1_qwen_2.1.safetensors",
-      "dir": "lora",
-      "filename": "bfs_head_v1.1_qwen_2.1.safetensors"
-    },
+    }
   ]
 }
