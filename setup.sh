@@ -4,6 +4,7 @@
 # This script:
 #   - downloads the models listed in your JSON into ComfyUI/models/<dir>
 #   - copies a GitHub repo's files into ComfyUI/input
+#   - saves workflow JSON files into ComfyUI/user/default/workflows
 # Files already present are skipped, so re-runs and restarts are fast.
 #
 # Two ways to use it:
@@ -22,6 +23,10 @@
 #   INPUT_REPO_URL     GitHub repo copied into ComfyUI/input
 #   INPUT_REPO_BRANCH  optional branch
 #   GITHUB_TOKEN       only for a private INPUT_REPO_URL (GH_TOKEN also accepted)
+#   WORKFLOW_URLS      raw URLs of workflow JSON files, separated by spaces or
+#                      commas; saved to ComfyUI/user/default/workflows
+#   WORKFLOWS_OVERWRITE  set to 1 to replace workflows that already exist
+#                      (default: keep them, so your edits in ComfyUI are safe)
 # Use RunPod Secrets for tokens, e.g. HF_TOKEN = {{ RUNPOD_SECRET_hf_token }}
 
 set -uo pipefail
@@ -45,6 +50,10 @@ INPUT_REPO_URL="${INPUT_REPO_URL:-}"
 # INPUT_REPO_URL="${INPUT_REPO_URL:-https://github.com/HoangN2108/<your-input-repo>}"
 INPUT_REPO_BRANCH="${INPUT_REPO_BRANCH:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+WORKFLOW_URLS="${WORKFLOW_URLS:-}"
+# Optional hard-coded default:
+# WORKFLOW_URLS="${WORKFLOW_URLS:-https://raw.githubusercontent.com/HoangN2108/Runpod_ComfyUI_Template/main/image_qwen_2.1_faceswap.json}"
+WORKFLOWS_OVERWRITE="${WORKFLOWS_OVERWRITE:-0}"
 
 log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
@@ -249,6 +258,42 @@ sync_input_repo() {
     log "Input files copied to $dest ($(find "$src" -type f -not -path '*/.git/*' | wc -l) files)"
 }
 
+download_workflows() {
+    if [ -z "$WORKFLOW_URLS" ]; then
+        log "No WORKFLOW_URLS set, skipping workflows"
+        return
+    fi
+    local dest_dir="$COMFY_DIR/user/default/workflows"
+    mkdir -p "$dest_dir"
+
+    local url name dest
+    for url in ${WORKFLOW_URLS//,/ }; do
+        # Accept normal GitHub page links too: turn /blob/ links into raw links
+        if [[ "$url" == https://github.com/*/blob/* ]]; then
+            url="${url/https:\/\/github.com\//https://raw.githubusercontent.com/}"
+            url="${url/\/blob\//\/}"
+        fi
+        name="$(basename "${url%%\?*}")"
+        case "$name" in
+            *.json) ;;
+            *) log "Skipping workflow (not a .json URL): $url"; continue ;;
+        esac
+        dest="$dest_dir/$name"
+        if [ -s "$dest" ] && [ "$WORKFLOWS_OVERWRITE" != "1" ]; then
+            log "Workflow exists, keeping it: $name"
+            continue
+        fi
+        if curl -fsSL --retry 3 "$url" -o "$dest.part" \
+            && python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$dest.part" 2>>"$LOG"; then
+            mv "$dest.part" "$dest"
+            log "Workflow saved: $name"
+        else
+            rm -f "$dest.part"
+            log "  FAILED workflow (bad URL or not valid JSON): $url"
+        fi
+    done
+}
+
 provision() {
     # Only one provisioning run at a time (e.g. entrypoint run + a manual run)
     exec 9>"$LOCK"
@@ -265,6 +310,7 @@ provision() {
     wait_for_comfy
     download_models
     sync_input_repo
+    download_workflows
     log "===== Done. In ComfyUI press R (or refresh the page) to see new models ====="
 }
 
