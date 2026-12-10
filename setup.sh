@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Add-on startup script for RunPod's official ComfyUI image (runpod/comfyui).
-# The image already installs and starts ComfyUI at /workspace/runpod-slim/ComfyUI.
-# This script runs in the background alongside it:
+# Add-on provisioning script for RunPod's official ComfyUI image (runpod/comfyui).
+# The image installs and starts ComfyUI at /workspace/runpod-slim/ComfyUI.
+# This script:
 #   - downloads the models listed in your JSON into ComfyUI/models/<dir>
 #   - copies a GitHub repo's files into ComfyUI/input
-# then hands over to the image's own /start.sh (ComfyUI, JupyterLab, FileBrowser).
-# Files already present are skipped, so restarts are fast.
+# Files already present are skipped, so re-runs and restarts are fast.
+#
+# Two ways to use it:
+#   1. Manually, on a running pod (terminal / SSH):
+#        curl -fsSL <raw setup.sh URL> -o /tmp/setup.sh
+#        nohup bash /tmp/setup.sh >/dev/null 2>&1 &
+#        tail -f /workspace/provision.log
+#      It sees /start.sh already running and only provisions.
+#   2. As the container entrypoint (custom image): it provisions in the
+#      background and hands over to the image's own /start.sh.
 #
 # Environment variables (set them in the RunPod template):
 #   MODELS_JSON_URL    URL of your models JSON (raw GitHub / Gist link)
@@ -13,19 +21,30 @@
 #   CIVITAI_TOKEN      Civitai API key
 #   INPUT_REPO_URL     GitHub repo copied into ComfyUI/input
 #   INPUT_REPO_BRANCH  optional branch
-#   GITHUB_TOKEN       only for a private INPUT_REPO_URL
+#   GITHUB_TOKEN       only for a private INPUT_REPO_URL (GH_TOKEN also accepted)
+# Use RunPod Secrets for tokens, e.g. HF_TOKEN = {{ RUNPOD_SECRET_hf_token }}
 
 set -uo pipefail
+
+# Terminal sessions may not inherit the template's env vars; the image's
+# /start.sh writes them to /etc/rp_environment, so load that if present.
+if [ -f /etc/rp_environment ]; then
+    # shellcheck disable=SC1091
+    set +u; source /etc/rp_environment; set -u
+fi
 
 WORKSPACE="${WORKSPACE:-/workspace}"
 COMFY_DIR="${COMFY_DIR:-$WORKSPACE/runpod-slim/ComfyUI}"
 LOG="$WORKSPACE/provision.log"
+LOCK="/tmp/comfy-provision.lock"
 MODELS_JSON_URL="${MODELS_JSON_URL:-}"
 HF_TOKEN="${HF_TOKEN:-}"
 CIVITAI_TOKEN="${CIVITAI_TOKEN:-}"
 INPUT_REPO_URL="${INPUT_REPO_URL:-}"
+# Optional hard-coded default (the URL is not secret; the token is):
+# INPUT_REPO_URL="${INPUT_REPO_URL:-https://github.com/HoangN2108/<your-input-repo>}"
 INPUT_REPO_BRANCH="${INPUT_REPO_BRANCH:-}"
-GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
 log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
@@ -58,6 +77,9 @@ def add(url, d, name=None):
         return
     if not name:
         name = unquote(os.path.basename(urlparse(url).path)) or ""
+    if name and ("/" in name or name in (".", "..")):
+        print(f"skip unsafe filename: {name}", file=sys.stderr)
+        return
     key = (d, name or url)
     if key in seen:
         return
@@ -112,12 +134,22 @@ download_one() {
     esac
 
     if [ -z "$name" ] || [[ "$url" == *civitai.com/api/download* && "$name" =~ ^[0-9]+$ ]]; then
-        # No usable filename: let the server name it (Civitai sends one)
+        # No usable filename: let the server name it (Civitai sends one).
+        # The real filename is unknown in advance, so remember finished URLs instead.
+        local done_list="$dest_dir/.downloaded_urls"
+        if [ -f "$done_list" ] && grep -qxF "$url" "$done_list"; then
+            log "Already downloaded, skipping: models/$dir <- $url"
+            return
+        fi
         log "Downloading (server-named) -> models/$dir : $url"
         local -a hargs=()
         for h in "${headers[@]}"; do hargs+=(-H "$h"); done
-        (cd "$dest_dir" && curl -fL -J -O --retry 3 "${hargs[@]}" "$url" >>"$LOG" 2>&1) \
-            && log "  done" || log "  FAILED: $url"
+        if (cd "$dest_dir" && curl -fL -J -O --retry 3 "${hargs[@]}" "$url" >>"$LOG" 2>&1); then
+            echo "$url" >>"$done_list"
+            log "  done"
+        else
+            log "  FAILED: $url  (check token / URL)"
+        fi
         return
     fi
 
@@ -179,7 +211,10 @@ download_models() {
 }
 
 sync_input_repo() {
-    [ -z "$INPUT_REPO_URL" ] && return
+    if [ -z "$INPUT_REPO_URL" ]; then
+        log "No INPUT_REPO_URL set, skipping input files"
+        return
+    fi
     local src="$WORKSPACE/input-repo"
     local dest="$COMFY_DIR/input"
     local url="${INPUT_REPO_URL%/}"
@@ -215,6 +250,13 @@ sync_input_repo() {
 }
 
 provision() {
+    # Only one provisioning run at a time (e.g. entrypoint run + a manual run)
+    exec 9>"$LOCK"
+    if ! flock -n 9; then
+        log "Another provisioning run is already in progress, exiting"
+        return 0
+    fi
+
     log "===== Provisioning started ====="
     if ! command -v aria2c >/dev/null 2>&1; then
         (apt-get update -qq && apt-get install -y -qq aria2) >>"$LOG" 2>&1 \
@@ -227,7 +269,14 @@ provision() {
 }
 
 mkdir -p "$WORKSPACE"
-provision &
 
-# Hand over to the image's normal startup (ComfyUI on 8188, FileBrowser 8080, Jupyter 8888)
-exec /start.sh
+if pgrep -f "/start.sh" >/dev/null; then
+    # Pod already running (manual run from a terminal): just provision
+    provision
+else
+    # Used as the container entrypoint: provision in the background (own
+    # subshell, so the lock is not inherited), then hand over to the image's
+    # normal startup (ComfyUI 8188, FileBrowser 8080, Jupyter 8888)
+    ( provision ) &
+    exec /start.sh
+fi
