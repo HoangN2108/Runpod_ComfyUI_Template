@@ -16,7 +16,7 @@
       "filename": "qwen_image_2.1_vae_bf16.safetensors"
     },
     {
-      "url": "hhttps://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/resolve/main/bfs_head_v1.1_qwen_2.1.safetensors",
+      "url": "https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/resolve/main/bfs_head_v1.1_qwen_2.1.safetensors",
       "dir": "loras",
       "filename": "bfs_head_v1.1_qwen_2.1.safetensors "
     }
